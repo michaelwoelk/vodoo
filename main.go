@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -606,6 +607,97 @@ func buildAbsenceMap(absences []Absence, hmap map[string]string) map[string]Abse
 
 // ─── File discovery & loading ───────────────────────────────────────────────
 
+// findDownloadPivot sucht im Download-Ordner die neueste Datei, deren Name mit
+// "Pivot Zeiterfassungen " beginnt (Pattern "Pivot Zeiterfassungen %"). Es wird
+// nur eine Datei zurückgegeben, die neuer ist als die zuletzt importierte
+// (Änderungsdatum von ./data/zeiterfassung.xlsx) — so wird nicht versehentlich
+// ein älterer Stand importiert. "" wenn nichts Neueres gefunden wird.
+func findDownloadPivot() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	const prefix = "Pivot Zeiterfassungen "
+	var newest string
+	var newestMod time.Time
+	for _, dl := range []string{"Downloads", "Download"} {
+		dir := filepath.Join(home, dl)
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			if newest == "" || info.ModTime().After(newestMod) {
+				newest = filepath.Join(dir, e.Name())
+				newestMod = info.ModTime()
+			}
+		}
+	}
+	if newest == "" {
+		return ""
+	}
+	// Nur fragen, wenn die gefundene Datei neuer ist als der aktuelle Import.
+	if info, err := os.Stat(filepath.Join(dataDir(), "zeiterfassung.xlsx")); err == nil {
+		if !newestMod.After(info.ModTime()) {
+			return ""
+		}
+	}
+	return newest
+}
+
+// importPivotFile verschiebt die übergebene "Pivot Zeiterfassungen %"-Datei als
+// hartes Replacement nach ./data/zeiterfassung.xlsx und gibt den Zielpfad zurück.
+func importPivotFile(src string) (string, error) {
+	dir := dataDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, "zeiterfassung.xlsx")
+	if err := moveFile(src, dst); err != nil {
+		return "", err
+	}
+	return dst, nil
+}
+
+// moveFile verschiebt src nach dst und überschreibt eine vorhandene Datei.
+// Fällt auf Kopieren+Löschen zurück, falls os.Rename über Dateisystemgrenzen
+// hinweg fehlschlägt.
+func moveFile(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	// Fallback: kopieren und dabei die Änderungszeit der Quelle erhalten, damit
+	// der Datumsvergleich beim nächsten Start funktioniert.
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Chtimes(dst, srcInfo.ModTime(), srcInfo.ModTime()); err != nil {
+		return err
+	}
+	return os.Remove(src)
+}
+
 func findDataFile() string {
 	dir := dataDir()
 	entries, _ := os.ReadDir(dir)
@@ -665,11 +757,13 @@ type appData struct {
 const numPages = 4
 
 type model struct {
-	data     appData
-	page     int // 0=Dashboard, 1=Jahr, 2=Monate, 3=Feiertage & Abwesenheiten
-	monthIdx int // selected month on Monate page (0-11)
-	width    int
-	height   int
+	data          appData
+	page          int // 0=Dashboard, 1=Jahr, 2=Monate, 3=Feiertage & Abwesenheiten
+	monthIdx      int // selected month on Monate page (0-11)
+	width         int
+	height        int
+	pendingImport string // Pfad einer im Download-Ordner gefundenen Pivot-Datei (Import-Abfrage)
+	statusMsg     string // kurze Statuszeile (z. B. nach Import)
 }
 
 var pageNames = []string{
@@ -701,6 +795,37 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		key := msg.String()
+
+		// Import-Abfrage hat Vorrang vor der normalen Navigation.
+		if m.pendingImport != "" {
+			switch key {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "j", "ja", "y", "enter":
+				src := m.pendingImport
+				m.pendingImport = ""
+				dst, err := importPivotFile(src)
+				if err != nil {
+					m.statusMsg = "Import fehlgeschlagen: " + err.Error()
+					return m, nil
+				}
+				data, err := loadAppData()
+				if err != nil {
+					m.statusMsg = "Import übernommen, aber Laden fehlgeschlagen: " + err.Error()
+					return m, nil
+				}
+				m.data = data
+				m.statusMsg = "Übernommen nach " + dst
+				return m, nil
+			default: // n / N / esc / alles andere: überspringen
+				m.pendingImport = ""
+				m.statusMsg = "Import übersprungen."
+				return m, nil
+			}
+		}
+
+		// Statuszeile ist transient: beim nächsten Tastendruck ausblenden.
+		m.statusMsg = ""
 
 		switch key {
 		case "ctrl+c", "q":
@@ -764,7 +889,40 @@ func (m model) View() string {
 		body = m.renderCombinedPage()
 	}
 
+	if m.statusMsg != "" {
+		body = accentStyle.Render(m.statusMsg) + "\n" + body
+	}
+
+	if m.pendingImport != "" {
+		return m.renderImportDialog()
+	}
+
 	return body
+}
+
+// renderImportDialog zeigt mittig die Abfrage, ob die im Download-Ordner
+// gefundene "Pivot Zeiterfassungen %"-Datei nach ./data/zeiterfassung.xlsx
+// übernommen werden soll.
+func (m model) renderImportDialog() string {
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(colPrimaryGreen).
+		Padding(1, 3)
+
+	content := lipgloss.JoinVertical(lipgloss.Left,
+		titleStyle.Render("Neue Zeiterfassung gefunden"),
+		"",
+		"Im Download-Ordner:",
+		accentStyle.Render(filepath.Base(m.pendingImport)),
+		"",
+		"Nach "+warnStyle.Render("./data/zeiterfassung.xlsx")+" übernehmen?",
+		dimStyle.Render("(ersetzt die vorhandene Datei)"),
+		"",
+		helpStyle.Render("j Übernehmen   n Überspringen"),
+	)
+
+	dialog := box.Render(content)
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, dialog)
 }
 
 
@@ -1802,29 +1960,22 @@ func (m model) countMissingDays() int {
 
 // ─── Main ───────────────────────────────────────────────────────────────────
 
-func main() {
-	flag.StringVar(&dataDirPath, "data", "", "Pfad zum Datenordner (default: ./data)")
-	flag.Parse()
-
-	if dataDirPath == "" {
-		dir, _ := os.Getwd()
-		dataDirPath = filepath.Join(dir, "data")
-	}
-
+// loadAppData liest alle Daten (Zeiten, Feiertage, Abwesenheiten) aus dem
+// Datenordner und baut die appData zusammen. Gibt Fehler zurück, statt das
+// Programm zu beenden, damit es auch zur Laufzeit (nach Import) neu geladen
+// werden kann.
+func loadAppData() (appData, error) {
 	path := findDataFile()
 	if path == "" {
-		fmt.Printf("Keine ODS/XLSX-Datei in %s gefunden.\n", dataDirPath)
-		os.Exit(1)
+		return appData{}, fmt.Errorf("keine ODS/XLSX-Datei in %s gefunden", dataDirPath)
 	}
 
 	timeData, err := loadTimeData(path)
 	if err != nil {
-		fmt.Printf("Fehler: %s\n", err)
-		os.Exit(1)
+		return appData{}, err
 	}
 	if len(timeData) == 0 {
-		fmt.Println("Keine Zeitdaten in der Datei gefunden.")
-		os.Exit(1)
+		return appData{}, fmt.Errorf("keine Zeitdaten in der Datei gefunden")
 	}
 
 	year := 0
@@ -1847,13 +1998,11 @@ func main() {
 	if holidayFile != "" {
 		holidays, err = readHolidays(holidayFile)
 		if err != nil {
-			fmt.Printf("Fehler beim Lesen der Feiertage (%s): %s\n", holidayFile, err)
-			os.Exit(1)
+			return appData{}, fmt.Errorf("Feiertage (%s): %w", holidayFile, err)
 		}
 	}
 	if len(holidays) == 0 {
-		fmt.Printf("Keine Feiertage-CSV gefunden in %s (feiertage_*.csv).\n", dataDirPath)
-		os.Exit(1)
+		return appData{}, fmt.Errorf("keine Feiertage-CSV gefunden in %s (feiertage_*.csv)", dataDirPath)
 	}
 	hmap := holidayMap(holidays)
 
@@ -1863,13 +2012,12 @@ func main() {
 	if absFile != "" {
 		absences, err = readAbsences(absFile)
 		if err != nil {
-			fmt.Printf("Fehler beim Lesen der Abwesenheiten (%s): %s\n", absFile, err)
-			os.Exit(1)
+			return appData{}, fmt.Errorf("Abwesenheiten (%s): %w", absFile, err)
 		}
 		absMap = buildAbsenceMap(absences, hmap)
 	}
 
-	data := appData{
+	return appData{
 		filePath: path,
 		year:     year,
 		timeData: timeData,
@@ -1879,9 +2027,28 @@ func main() {
 		holidays: holidays,
 		minDate:  minDate,
 		maxDate:  maxDate,
+	}, nil
+}
+
+func main() {
+	flag.StringVar(&dataDirPath, "data", "", "Pfad zum Datenordner (default: ./data)")
+	flag.Parse()
+
+	if dataDirPath == "" {
+		dir, _ := os.Getwd()
+		dataDirPath = filepath.Join(dir, "data")
 	}
 
-	p := tea.NewProgram(initialModel(data), tea.WithAltScreen())
+	data, err := loadAppData()
+	if err != nil {
+		fmt.Printf("Fehler: %s\n", err)
+		os.Exit(1)
+	}
+
+	m := initialModel(data)
+	m.pendingImport = findDownloadPivot()
+
+	p := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Printf("Fehler: %v\n", err)
 		os.Exit(1)
