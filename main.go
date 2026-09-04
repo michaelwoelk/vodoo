@@ -80,7 +80,6 @@ var (
 	barEmpty = lipgloss.NewStyle().Foreground(colBgMidGrey)
 )
 
-
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 func formatHours(h float64) string {
@@ -607,24 +606,30 @@ func buildAbsenceMap(absences []Absence, hmap map[string]string) map[string]Abse
 
 // ─── File discovery & loading ───────────────────────────────────────────────
 
-// findDownloadPivot sucht im Download-Ordner die neueste Datei, deren Name mit
-// "Pivot Zeiterfassungen " beginnt (Pattern "Pivot Zeiterfassungen %"). Es wird
-// nur eine Datei zurückgegeben, die neuer ist als die zuletzt importierte
-// (Änderungsdatum von ./data/zeiterfassung.xlsx) — so wird nicht versehentlich
-// ein älterer Stand importiert. "" wenn nichts Neueres gefunden wird.
-func findDownloadPivot() string {
+// importCandidate beschreibt eine im Download-Ordner gefundene Datei, die per
+// Abfrage nach ./data/ übernommen werden kann.
+type importCandidate struct {
+	src   string // Quellpfad im Download-Ordner
+	dst   string // Zielpfad in ./data/
+	title string // Überschrift für den Import-Dialog
+}
+
+// findDownloadFile sucht im Download-Ordner des Users die neueste Datei, deren
+// Name (case-insensitiv) mit prefix beginnt. Es wird nur eine Datei
+// zurückgegeben, die neuer ist als dst (Änderungsdatum) — so wird nicht
+// versehentlich ein älterer Stand importiert. "" wenn nichts Neueres gefunden.
+func findDownloadFile(prefix, dst string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	const prefix = "Pivot Zeiterfassungen "
 	var newest string
 	var newestMod time.Time
 	for _, dl := range []string{"Downloads", "Download"} {
 		dir := filepath.Join(home, dl)
 		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			if e.IsDir() || !strings.HasPrefix(strings.ToLower(e.Name()), strings.ToLower(prefix)) {
 				continue
 			}
 			info, err := e.Info()
@@ -641,7 +646,7 @@ func findDownloadPivot() string {
 		return ""
 	}
 	// Nur fragen, wenn die gefundene Datei neuer ist als der aktuelle Import.
-	if info, err := os.Stat(filepath.Join(dataDir(), "zeiterfassung.xlsx")); err == nil {
+	if info, err := os.Stat(dst); err == nil {
 		if !newestMod.After(info.ModTime()) {
 			return ""
 		}
@@ -649,18 +654,38 @@ func findDownloadPivot() string {
 	return newest
 }
 
-// importPivotFile verschiebt die übergebene "Pivot Zeiterfassungen %"-Datei als
-// hartes Replacement nach ./data/zeiterfassung.xlsx und gibt den Zielpfad zurück.
-func importPivotFile(src string) (string, error) {
-	dir := dataDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+// findDownloadImports sammelt alle importierbaren Downloads: die Pivot-Datei
+// der Zeiterfassung und den Abwesenheiten-Export (Urlaub/Krankheit).
+func findDownloadImports() []importCandidate {
+	var out []importCandidate
+
+	pivotDst := filepath.Join(dataDir(), "zeiterfassung.xlsx")
+	if src := findDownloadFile("Pivot Zeiterfassungen ", pivotDst); src != "" {
+		out = append(out, importCandidate{src: src, dst: pivotDst, title: "Neue Zeiterfassung gefunden"})
+	}
+
+	// Ziel ist die vorhandene Abwesenheiten-CSV, sonst der Standardname.
+	absDst := findAbsenceFile()
+	if absDst == "" {
+		absDst = filepath.Join(dataDir(), "Abwesenheiten (hr.leave).csv")
+	}
+	if src := findDownloadFile("Abwesenheiten", absDst); src != "" {
+		out = append(out, importCandidate{src: src, dst: absDst, title: "Neue Abwesenheiten gefunden"})
+	}
+
+	return out
+}
+
+// importDownloadFile verschiebt die gefundene Datei als hartes Replacement an
+// ihren Zielpfad in ./data/ und gibt den Zielpfad zurück.
+func importDownloadFile(c importCandidate) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(c.dst), 0o755); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(dir, "zeiterfassung.xlsx")
-	if err := moveFile(src, dst); err != nil {
+	if err := moveFile(c.src, c.dst); err != nil {
 		return "", err
 	}
-	return dst, nil
+	return c.dst, nil
 }
 
 // moveFile verschiebt src nach dst und überschreibt eine vorhandene Datei.
@@ -740,15 +765,15 @@ func loadTimeData(path string) (map[string]float64, error) {
 // ─── App data (shared across views) ────────────────────────────────────────
 
 type appData struct {
-	filePath  string
-	year      int
-	timeData  map[string]float64
-	hmap      map[string]string
-	absMap    map[string]AbsenceDay
-	absences  []Absence
-	holidays  []Holiday
-	minDate   string
-	maxDate   string
+	filePath string
+	year     int
+	timeData map[string]float64
+	hmap     map[string]string
+	absMap   map[string]AbsenceDay
+	absences []Absence
+	holidays []Holiday
+	minDate  string
+	maxDate  string
 }
 
 // ─── Bubble Tea model ───────────────────────────────────────────────────────
@@ -757,13 +782,13 @@ type appData struct {
 const numPages = 4
 
 type model struct {
-	data          appData
-	page          int // 0=Dashboard, 1=Jahr, 2=Monate, 3=Feiertage & Abwesenheiten
-	monthIdx      int // selected month on Monate page (0-11)
-	width         int
-	height        int
-	pendingImport string // Pfad einer im Download-Ordner gefundenen Pivot-Datei (Import-Abfrage)
-	statusMsg     string // kurze Statuszeile (z. B. nach Import)
+	data           appData
+	page           int // 0=Dashboard, 1=Jahr, 2=Monate, 3=Feiertage & Abwesenheiten
+	monthIdx       int // selected month on Monate page (0-11)
+	width          int
+	height         int
+	pendingImports []importCandidate // im Download-Ordner gefundene Dateien (Import-Abfrage, nacheinander)
+	statusMsg      string            // kurze Statuszeile (z. B. nach Import)
 }
 
 var pageNames = []string{
@@ -797,14 +822,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		key := msg.String()
 
 		// Import-Abfrage hat Vorrang vor der normalen Navigation.
-		if m.pendingImport != "" {
+		if len(m.pendingImports) > 0 {
 			switch key {
 			case "ctrl+c":
 				return m, tea.Quit
 			case "j", "ja", "y", "enter":
-				src := m.pendingImport
-				m.pendingImport = ""
-				dst, err := importPivotFile(src)
+				cand := m.pendingImports[0]
+				m.pendingImports = m.pendingImports[1:]
+				dst, err := importDownloadFile(cand)
 				if err != nil {
 					m.statusMsg = "Import fehlgeschlagen: " + err.Error()
 					return m, nil
@@ -818,7 +843,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusMsg = "Übernommen nach " + dst
 				return m, nil
 			default: // n / N / esc / alles andere: überspringen
-				m.pendingImport = ""
+				m.pendingImports = m.pendingImports[1:]
 				m.statusMsg = "Import übersprungen."
 				return m, nil
 			}
@@ -860,7 +885,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-
 // ─── View rendering ─────────────────────────────────────────────────────────
 
 func (m model) pageIndicator() string {
@@ -893,7 +917,7 @@ func (m model) View() string {
 		body = accentStyle.Render(m.statusMsg) + "\n" + body
 	}
 
-	if m.pendingImport != "" {
+	if len(m.pendingImports) > 0 {
 		return m.renderImportDialog()
 	}
 
@@ -901,21 +925,22 @@ func (m model) View() string {
 }
 
 // renderImportDialog zeigt mittig die Abfrage, ob die im Download-Ordner
-// gefundene "Pivot Zeiterfassungen %"-Datei nach ./data/zeiterfassung.xlsx
+// gefundene Datei (Zeiterfassung oder Abwesenheiten) nach ./data/
 // übernommen werden soll.
 func (m model) renderImportDialog() string {
+	cand := m.pendingImports[0]
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(colPrimaryGreen).
 		Padding(1, 3)
 
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		titleStyle.Render("Neue Zeiterfassung gefunden"),
+		titleStyle.Render(cand.title),
 		"",
 		"Im Download-Ordner:",
-		accentStyle.Render(filepath.Base(m.pendingImport)),
+		accentStyle.Render(filepath.Base(cand.src)),
 		"",
-		"Nach "+warnStyle.Render("./data/zeiterfassung.xlsx")+" übernehmen?",
+		"Nach "+warnStyle.Render(cand.dst)+" übernehmen?",
 		dimStyle.Render("(ersetzt die vorhandene Datei)"),
 		"",
 		helpStyle.Render("j Übernehmen   n Überspringen"),
@@ -924,7 +949,6 @@ func (m model) renderImportDialog() string {
 	dialog := box.Render(content)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, dialog)
 }
-
 
 func (m model) renderYearPage() string {
 	nav := m.pageIndicator()
@@ -1068,13 +1092,13 @@ func (m model) renderMonthPage() string {
 // ─── Dashboard (start screen) ───────────────────────────────────────────────
 
 var (
-	cardWidth    = 34
-	cardHeight   = 10
-	cardPadding  = lipgloss.NewStyle().Padding(1, 2)
-	cardTitle    = lipgloss.NewStyle().Bold(true).MarginBottom(1)
-	bigNumber    = lipgloss.NewStyle().Bold(true)
-	cardDetail   = lipgloss.NewStyle().Foreground(colPrimaryGrey)
-	cardBase = lipgloss.NewStyle().
+	cardWidth   = 34
+	cardHeight  = 10
+	cardPadding = lipgloss.NewStyle().Padding(1, 2)
+	cardTitle   = lipgloss.NewStyle().Bold(true).MarginBottom(1)
+	bigNumber   = lipgloss.NewStyle().Bold(true)
+	cardDetail  = lipgloss.NewStyle().Foreground(colPrimaryGrey)
+	cardBase    = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			Width(cardWidth).
 			Height(cardHeight).
@@ -1705,7 +1729,6 @@ func (m model) renderYearHeatmap() string {
 	return b.String()
 }
 
-
 var (
 	calCellHoliday = lipgloss.NewStyle().Foreground(colMint)
 	calCellAbsence = lipgloss.NewStyle().Foreground(colYellow)
@@ -1832,7 +1855,6 @@ func (m model) renderMonthCalendar(month int) string {
 	return strings.Join(allRows, "\n")
 }
 
-
 // ─── Combined Feiertage & Abwesenheiten page ───────────────────────────────
 
 func (m model) renderCombinedPage() string {
@@ -1841,11 +1863,11 @@ func (m model) renderCombinedPage() string {
 	help := helpStyle.Render("←→ Seite wechseln  q Beenden")
 
 	type entry struct {
-		date time.Time
-		wd   string
-		kind string
+		date       time.Time
+		wd         string
+		kind       string
 		kindStyled string
-		name string
+		name       string
 	}
 
 	var entries []entry
@@ -1957,7 +1979,6 @@ func (m model) countMissingDays() int {
 	return count
 }
 
-
 // ─── Main ───────────────────────────────────────────────────────────────────
 
 // loadAppData liest alle Daten (Zeiten, Feiertage, Abwesenheiten) aus dem
@@ -2046,7 +2067,7 @@ func main() {
 	}
 
 	m := initialModel(data)
-	m.pendingImport = findDownloadPivot()
+	m.pendingImports = findDownloadImports()
 
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
