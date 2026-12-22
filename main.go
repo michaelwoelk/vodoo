@@ -143,7 +143,12 @@ func daysInMonth(year int, month time.Month) int {
 type Holiday struct {
 	Date time.Time
 	Name string
+	// Fraction ist der arbeitsfreie Anteil des Tages: 1 = ganzer Feiertag,
+	// 0.5 = halber freier Tag (z. B. Heiligabend/Silvester).
+	Fraction float64
 }
+
+func (h Holiday) IsHalfDay() bool { return h.Fraction < 1 }
 
 var dataDirPath string
 
@@ -174,6 +179,7 @@ func readHolidays(path string) ([]Holiday, error) {
 	defer f.Close()
 
 	reader := csv.NewReader(f)
+	reader.FieldsPerRecord = -1 // optionale Spalte "Anteil"
 	records, err := reader.ReadAll()
 	if err != nil {
 		return nil, err
@@ -192,19 +198,42 @@ func readHolidays(path string) ([]Holiday, error) {
 		if err != nil {
 			continue
 		}
+		fraction := 1.0
+		if len(row) >= 4 {
+			v := strings.ReplaceAll(strings.TrimSpace(row[3]), ",", ".")
+			if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
+				fraction = f
+			}
+		}
 		holidays = append(holidays, Holiday{
-			Date: t,
-			Name: strings.TrimSpace(row[2]),
+			Date:     t,
+			Name:     strings.TrimSpace(row[2]),
+			Fraction: fraction,
 		})
 	}
 	sort.Slice(holidays, func(i, j int) bool { return holidays[i].Date.Before(holidays[j].Date) })
 	return holidays, nil
 }
 
+// holidayMap enthält nur ganze Feiertage – Tage, die komplett arbeitsfrei sind.
+// Halbe freie Tage stehen in halfHolidayMap und bleiben reguläre Arbeitstage
+// mit reduziertem Soll.
 func holidayMap(holidays []Holiday) map[string]string {
 	m := make(map[string]string)
 	for _, h := range holidays {
-		m[dateKey(h.Date)] = h.Name
+		if !h.IsHalfDay() {
+			m[dateKey(h.Date)] = h.Name
+		}
+	}
+	return m
+}
+
+func halfHolidayMap(holidays []Holiday) map[string]Holiday {
+	m := make(map[string]Holiday)
+	for _, h := range holidays {
+		if h.IsHalfDay() {
+			m[dateKey(h.Date)] = h
+		}
 	}
 	return m
 }
@@ -768,12 +797,55 @@ type appData struct {
 	filePath string
 	year     int
 	timeData map[string]float64
-	hmap     map[string]string
+	hmap     map[string]string  // ganze Feiertage
+	halfHol  map[string]Holiday // halbe freie Tage (Fraction < 1)
 	absMap   map[string]AbsenceDay
 	absences []Absence
 	holidays []Holiday
 	minDate  string
 	maxDate  string
+}
+
+// sollFactor liefert den Soll-Anteil eines Tages in Arbeitstagen (1 = 8h).
+// Wochenenden und ganze Feiertage zählen 0, halbe freie Tage und halbe
+// Abwesenheiten reduzieren jeweils um ihren Anteil; beides kombiniert kann den
+// Tag komplett frei machen.
+func (d appData) sollFactor(day time.Time) float64 {
+	dk := dateKey(day)
+	if !isWeekday(day) {
+		return 0
+	}
+	if _, isH := d.hmap[dk]; isH {
+		return 0
+	}
+	f := 1.0
+	if h, ok := d.halfHol[dk]; ok {
+		f -= h.Fraction
+	}
+	if ad, ok := d.absMap[dk]; ok {
+		if ad.HalfDay {
+			f -= 0.5
+		} else {
+			f = 0
+		}
+	}
+	if f < 0 {
+		f = 0
+	}
+	return f
+}
+
+// sollFactorSum summiert sollFactor über die Tage; mit until != nil nur Tage
+// bis einschließlich until.
+func (d appData) sollFactorSum(days []time.Time, until *time.Time) float64 {
+	sum := 0.0
+	for _, day := range days {
+		if until != nil && day.After(*until) {
+			continue
+		}
+		sum += d.sollFactor(day)
+	}
+	return sum
 }
 
 // ─── Bubble Tea model ───────────────────────────────────────────────────────
@@ -987,17 +1059,7 @@ func (m model) renderMonthPage() string {
 		mo := time.Month(mi + 1)
 		wd := workingDaysInMonth(d.year, mo, d.hmap)
 
-		netWd := 0.0
-		for _, day := range wd {
-			dk := dateKey(day)
-			if ad, ok := d.absMap[dk]; ok {
-				if ad.HalfDay {
-					netWd += 0.5
-				}
-			} else {
-				netWd += 1.0
-			}
-		}
+		netWd := d.sollFactorSum(wd, nil)
 
 		monthHours := 0.0
 		for dk, h := range d.timeData {
@@ -1016,20 +1078,7 @@ func (m model) renderMonthPage() string {
 		} else if firstOfMonth.After(today) {
 			soll = netWd * standardHoursPerDay
 		} else {
-			elapsed := 0.0
-			for _, day := range wd {
-				if !day.After(today) {
-					dk := dateKey(day)
-					if ad, ok := d.absMap[dk]; ok {
-						if ad.HalfDay {
-							elapsed += 0.5
-						}
-					} else {
-						elapsed += 1.0
-					}
-				}
-			}
-			soll = elapsed * standardHoursPerDay
+			soll = d.sollFactorSum(wd, &today) * standardHoursPerDay
 		}
 
 		balance := monthHours - soll
@@ -1142,13 +1191,14 @@ func todayCard(d appData) string {
 	borderColor := colBgMidGrey
 
 	if hours, ok := d.timeData[todayKey]; ok && hours > 0 {
-		diff := hours - standardHoursPerDay
+		sollToday := d.sollFactor(today) * standardHoursPerDay
+		diff := hours - sollToday
 		color := colPrimaryGreen
 		if diff < 0 {
 			color = colYellow
 		}
 		line1 = bigNumber.Foreground(color).Render(formatHours(hours))
-		line2 = cardDetail.Render(fmt.Sprintf("Soll %s  (%+.1fh)", formatHours(standardHoursPerDay), diff))
+		line2 = cardDetail.Render(fmt.Sprintf("Soll %s  (%+.1fh)", formatHours(sollToday), diff))
 		if diff >= 0 {
 			borderColor = colPrimaryGreen
 		}
@@ -1183,7 +1233,6 @@ func todayCard(d appData) string {
 func (m model) renderDashboard() string {
 	d := m.data
 	today := time.Now()
-	todayKey := dateKey(today)
 	curMonth := today.Month()
 
 	allWorking := workingDaysInYear(d.year, d.hmap)
@@ -1195,17 +1244,7 @@ func (m model) renderDashboard() string {
 	}
 	daysWorked := len(d.timeData)
 
-	elapsedNetYear := 0.0
-	for _, day := range allWorking {
-		if dateKey(day) <= todayKey {
-			dk := dateKey(day)
-			if ad, ok := d.absMap[dk]; ok && ad.HalfDay {
-				elapsedNetYear += 0.5
-			} else if !ok {
-				elapsedNetYear += 1.0
-			}
-		}
-	}
+	elapsedNetYear := d.sollFactorSum(allWorking, &today)
 	expectedYear := elapsedNetYear * standardHoursPerDay
 	balanceYear := totalHours - expectedYear
 
@@ -1221,17 +1260,7 @@ func (m model) renderDashboard() string {
 	}
 
 	wd := workingDaysInMonth(d.year, curMonth, d.hmap)
-	elapsedNetMonth := 0.0
-	for _, day := range wd {
-		if !day.After(today) {
-			dk := dateKey(day)
-			if ad, ok := d.absMap[dk]; ok && ad.HalfDay {
-				elapsedNetMonth += 0.5
-			} else if !ok {
-				elapsedNetMonth += 1.0
-			}
-		}
-	}
+	elapsedNetMonth := d.sollFactorSum(wd, &today)
 	expectedMonth := elapsedNetMonth * standardHoursPerDay
 	balanceMonth := monthHours - expectedMonth
 
@@ -1249,11 +1278,11 @@ func (m model) renderDashboard() string {
 			krankDays += inc
 		}
 	}
-	netWorkingDays := float64(len(allWorking)) - urlaubDays - krankDays
+	netWorkingDays := d.sollFactorSum(allWorking, nil)
 
 	holidaysOnWeekdays := 0
 	for _, h := range d.holidays {
-		if isWeekday(h.Date) {
+		if isWeekday(h.Date) && !h.IsHalfDay() {
 			holidaysOnWeekdays++
 		}
 	}
@@ -1366,7 +1395,7 @@ func (m model) renderWeekView() string {
 
 	barWidth := 30
 	labelCol := lipgloss.NewStyle().Width(12)
-	infoCol := lipgloss.NewStyle().Width(10)
+	infoCol := lipgloss.NewStyle().Width(20)
 
 	var rows []string
 	weekTotal := 0.0
@@ -1385,6 +1414,7 @@ func (m model) renderWeekView() string {
 
 		hours, hasEntry := d.timeData[dk]
 		_, isHoliday := d.hmap[dk]
+		_, isHalfHol := d.halfHol[dk]
 		ad, isAbsent := d.absMap[dk]
 
 		var bar, info string
@@ -1394,6 +1424,40 @@ func (m model) renderWeekView() string {
 			p := progress.New(progress.WithSolidFill("#B5DEC2"), progress.WithWidth(barWidth), progress.WithoutPercentage())
 			bar = p.ViewAs(1.0)
 			info = holidayStyle.Render("Feiertag")
+		case isHalfHol:
+			// Geteilter Balken: linke Hälfte halber Feiertag, rechte Hälfte
+			// Abwesenheit oder gebuchte Stunden (gleicher Maßstab: 5h = halbe Breite).
+			halfW := barWidth / 2
+			left := progress.New(progress.WithSolidFill("#B5DEC2"), progress.WithWidth(halfW), progress.WithoutPercentage()).ViewAs(1.0)
+			var right, rinfo string
+			switch {
+			case isAbsent:
+				color, text := "#FFE665", "Urlaub½"
+				if ad.Category == "Krank" {
+					color, text = "#FF9F62", "Krank½"
+				}
+				right = progress.New(progress.WithSolidFill(color), progress.WithWidth(barWidth-halfW), progress.WithoutPercentage()).ViewAs(1.0)
+				rinfo = lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render(text)
+			case hasEntry && hours > 0:
+				weekTotal += hours
+				pct := hours / 5.0
+				if pct > 1 {
+					pct = 1
+				}
+				color := "#A0D22B"
+				if hours < d.sollFactor(day)*standardHoursPerDay {
+					color = "#FFE665"
+				}
+				right = progress.New(progress.WithSolidFill(color), progress.WithWidth(barWidth-halfW), progress.WithoutPercentage()).ViewAs(pct)
+				rinfo = lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render(formatHours(hours))
+			default:
+				right = progress.New(progress.WithSolidFill("#5B5B5B"), progress.WithWidth(barWidth-halfW), progress.WithoutPercentage()).ViewAs(0.0)
+				if !day.After(today) {
+					rinfo = negativeStyle.Render("--")
+				}
+			}
+			bar = left + right
+			info = holidayStyle.Render("Feiertag½") + " " + rinfo
 		case isAbsent && !ad.HalfDay:
 			color := "#FFE665"
 			infoText := "Urlaub"
@@ -1411,7 +1475,7 @@ func (m model) renderWeekView() string {
 				pct = 1
 			}
 			color := "#A0D22B"
-			if hours < standardHoursPerDay {
+			if hours < d.sollFactor(day)*standardHoursPerDay {
 				color = "#FFE665"
 			}
 			p := progress.New(progress.WithSolidFill(color), progress.WithWidth(barWidth), progress.WithoutPercentage())
@@ -1437,18 +1501,7 @@ func (m model) renderWeekView() string {
 		// Count actual Soll days (exclude holidays, full absences; half-day = 0.5)
 		sollDays := 0.0
 		for i := 0; i < 5; i++ {
-			day := monday.AddDate(0, 0, i)
-			dk := dateKey(day)
-			if _, isH := d.hmap[dk]; isH {
-				continue
-			}
-			if ad, isA := d.absMap[dk]; isA {
-				if ad.HalfDay {
-					sollDays += 0.5
-				}
-				continue
-			}
-			sollDays += 1.0
+			sollDays += d.sollFactor(monday.AddDate(0, 0, i))
 		}
 		sollWeek := sollDays * standardHoursPerDay
 		footer = fmt.Sprintf("  %s %s / %s  %s",
@@ -1467,7 +1520,6 @@ func (m model) renderYearly() string {
 	d := m.data
 	allWorking := workingDaysInYear(d.year, d.hmap)
 	today := time.Now()
-	todayKey := dateKey(today)
 
 	totalHours := 0.0
 	for _, h := range d.timeData {
@@ -1493,28 +1545,16 @@ func (m model) renderYearly() string {
 			krankDays += inc
 		}
 	}
-	netWorkingDays := float64(totalWorkingDays) - urlaubDays - krankDays
+	netWorkingDays := d.sollFactorSum(allWorking, nil)
 
 	holidaysOnWeekdays := 0
 	for _, h := range d.holidays {
-		if isWeekday(h.Date) {
+		if isWeekday(h.Date) && !h.IsHalfDay() {
 			holidaysOnWeekdays++
 		}
 	}
 
-	elapsedNet := 0.0
-	for _, day := range allWorking {
-		if dateKey(day) <= todayKey {
-			dk := dateKey(day)
-			if ad, ok := d.absMap[dk]; ok {
-				if ad.HalfDay {
-					elapsedNet += 0.5
-				}
-			} else {
-				elapsedNet += 1.0
-			}
-		}
-	}
+	elapsedNet := d.sollFactorSum(allWorking, &today)
 
 	expectedHours := elapsedNet * standardHoursPerDay
 	balance := totalHours - expectedHours
@@ -1772,6 +1812,7 @@ func (m model) renderMonthCalendar(month int) string {
 			dk := dateKey(dt)
 			hours, hasEntry := d.timeData[dk]
 			_, isHoliday := d.hmap[dk]
+			_, isHalfHol := d.halfHol[dk]
 			ad, isAbsent := d.absMap[dk]
 			isToday := dateKey(dt) == dateKey(today)
 
@@ -1785,6 +1826,30 @@ func (m model) renderMonthCalendar(month int) string {
 			case isHoliday:
 				detail = "Feiert."
 				detailStyle = calCellHoliday
+			case isHalfHol && wi < 5:
+				// Halber Feiertag + zweite Hälfte (Abwesenheit/Stunden/fehlt)
+				var second string
+				switch {
+				case isAbsent && ad.Category == "Krank":
+					second = calCellSick.Render("Krank½")
+				case isAbsent:
+					second = calCellAbsence.Render("Urlaub½")
+				case hasEntry:
+					monthTotal += hours
+					st := positiveStyle
+					if hours < d.sollFactor(dt)*standardHoursPerDay {
+						st = warnStyle
+					}
+					second = st.Render(formatHours(hours))
+				case !dt.After(today):
+					second = negativeStyle.Bold(true).Render("FEHLT")
+				}
+				// zweizeilig, da die Zelle für beide Wörter zu schmal ist
+				detail = calCellHoliday.Render("Feiertag½")
+				if second != "" {
+					detail += "\n" + second
+				}
+				detailStyle = lipgloss.NewStyle()
 			case isAbsent && !ad.HalfDay:
 				detail = "Urlaub"
 				detailStyle = calCellAbsence
@@ -1803,7 +1868,7 @@ func (m model) renderMonthCalendar(month int) string {
 			case hasEntry:
 				monthTotal += hours
 				detail = formatHours(hours)
-				if hours >= standardHoursPerDay {
+				if hours >= d.sollFactor(dt)*standardHoursPerDay {
 					detailStyle = positiveStyle
 				} else {
 					detailStyle = warnStyle
@@ -1878,6 +1943,9 @@ func (m model) renderCombinedPage() string {
 		if wdIdx(h.Date) >= 5 {
 			styled = dimStyle.Render("Feiertag (WE)")
 			kind = "Feiertag (WE)"
+		} else if h.IsHalfDay() {
+			styled = holidayStyle.Render("Feiertag") + dimStyle.Render(" (½)")
+			kind = "Feiertag (½)"
 		}
 		entries = append(entries, entry{h.Date, weekdaysDE[wdIdx(h.Date)], kind, styled, h.Name})
 	}
@@ -1968,7 +2036,7 @@ func (m model) countMissingDays() int {
 	for _, day := range allWorking {
 		dk := dateKey(day)
 		if !day.After(today) {
-			if ad, ok := d.absMap[dk]; ok && !ad.HalfDay {
+			if d.sollFactor(day) == 0 {
 				continue
 			}
 			if _, has := d.timeData[dk]; !has {
@@ -2026,6 +2094,7 @@ func loadAppData() (appData, error) {
 		return appData{}, fmt.Errorf("keine Feiertage-CSV gefunden in %s (feiertage_*.csv)", dataDirPath)
 	}
 	hmap := holidayMap(holidays)
+	halfHol := halfHolidayMap(holidays)
 
 	var absences []Absence
 	absMap := make(map[string]AbsenceDay)
@@ -2043,6 +2112,7 @@ func loadAppData() (appData, error) {
 		year:     year,
 		timeData: timeData,
 		hmap:     hmap,
+		halfHol:  halfHol,
 		absMap:   absMap,
 		absences: absences,
 		holidays: holidays,

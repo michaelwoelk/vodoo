@@ -42,11 +42,12 @@ Uses brand color tokens defined as constants (`colPrimaryGreen`, `colMint`, `col
 
 - `Zeiterfassungen.ods` or `.xlsx` — time entries with German date format ("02 Jan. 2026") + hours as float
 - `Abwesenheiten (hr.leave).csv` — absence export (Urlaub, Krankheit) with start/end datetime, duration, status
-- `feiertage_karlsruhe_2026.csv` — holidays from CSV (not computed)
+- `feiertage_karlsruhe_2026.csv` — holidays from CSV (not computed); columns `Datum,Tag,Feiertag[,Anteil]`. Optional `Anteil` (e.g. `0.5`) marks a half day off (Heiligabend/Silvester): the day stays a working day with reduced Soll and is kept out of `hmap` (full holidays only), stored in `halfHol` instead
 
 ## Important Patterns
 
 - **No ANSI in Bubble Tea table cells** — the table widget miscounts width with escape codes. Use plain text in table rows, or render tables manually with lipgloss for per-cell colors.
 - **Unicode width issues** — characters like `░█▸─` have ambiguous terminal width. Use `lipgloss.NewStyle().Width()` instead of `fmt.Sprintf("%-Ns")` for alignment with styled text.
 - **German locale** — all UI text, date parsing, and month names are German. Date format in exports: "DD Mon. YYYY" with German month abbreviations (Jan., Feb., März, Apr., Mai, Juni, Juli, Aug., Sep., Okt., Nov., Dez.).
-- **Half-day absences** (0.5 days) reduce Soll by 4h, not 8h.
+- **Half-day absences** (0.5 days) reduce Soll by 4h, not 8h. Half holiday + half absence = 0h Soll.
+- **Soll per day** always via `appData.sollFactor()` / `sollFactorSum()` — never recompute holiday/absence logic inline.
